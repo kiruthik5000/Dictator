@@ -11,12 +11,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows_sys::Win32::System::Diagnostics::Debug::Beep;
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::HiDpi::{
@@ -53,6 +53,8 @@ const ID_TRAY_EXIT: usize = 1003;
 // Resource ID defined in ui/icons/app.rc.
 const APP_ICON_ID: usize = 1;
 static HOTKEY_LABEL: OnceLock<&'static str> = OnceLock::new();
+static START_CUE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/start-cue.wav"));
+static STOP_CUE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stop-cue.wav"));
 
 // ============================================================
 // WINDOWS STARTUP SHORTCUT (shell:startup — No Registry)
@@ -192,6 +194,7 @@ struct AppState {
     started: Instant,
     last_activity_ms: AtomicU64,
     audio_rms_bits: AtomicU32,
+    cue_lock: Mutex<()>,
 }
 
 impl AppState {
@@ -204,6 +207,7 @@ impl AppState {
             started: Instant::now(),
             last_activity_ms: AtomicU64::new(0),
             audio_rms_bits: AtomicU32::new(0.0f32.to_bits()),
+            cue_lock: Mutex::new(()),
         }
     }
 
@@ -241,17 +245,26 @@ impl AppState {
         self.set_audio_rms(0.0);
         self.mark_activity();
         self.session.fetch_add(1, Ordering::AcqRel);
-        play_beep_async(&[(880, 80), (1320, 85)]);
+    }
+
+    fn play_start_cue(&self, session: u64) {
+        let _cue = self.cue_lock.lock().unwrap();
+        if self.is_session(session) {
+            play_cue(START_CUE);
+        }
     }
 
     fn sleep(&self) {
+        // Serialize with the capture-ready cue so a previous session cannot
+        // play its start sound after the stop cue.
+        let _cue = self.cue_lock.lock().unwrap();
         if self.active_session().is_none() {
             return;
         }
         self.session.fetch_add(1, Ordering::AcqRel);
         self.recording.store(false, Ordering::Release);
         self.set_audio_rms(0.0);
-        play_beep_async(&[(660, 80), (440, 85)]);
+        play_cue(STOP_CUE);
     }
 
     fn toggle(&self) {
@@ -451,15 +464,16 @@ unsafe fn create_dock_window() -> Result<HWND> {
     Ok(hwnd)
 }
 
-fn play_beep_async(tones: &[(u32, u32)]) {
-    let sequence = tones.to_vec();
-    std::thread::spawn(move || {
-        for (freq, dur) in sequence {
-            unsafe {
-                Beep(freq, dur);
-            }
-        }
-    });
+fn play_cue(wav: &'static [u8]) {
+    // Embedded PCM is valid for the entire process lifetime. Asynchronous
+    // playback leaves microphone capture and the UI free to continue.
+    unsafe {
+        PlaySoundW(
+            wav.as_ptr().cast(),
+            null_mut(),
+            SND_MEMORY | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
 }
 
 // ============================================================
@@ -608,10 +622,19 @@ fn run() -> Result<()> {
                             state.toggle();
                         }
                     }
-                    while let Ok((session, error)) = error_rx.try_recv() {
-                        if state.is_session(session) {
-                            state.sleep();
-                            show_error(&error);
+                    while let Ok(error) = error_rx.try_recv() {
+                        match error {
+                            audio::WorkerError::Startup(message) => {
+                                state.sleep();
+                                show_error(&message);
+                            }
+                            audio::WorkerError::Session(session, message)
+                                if state.is_session(session) =>
+                            {
+                                state.sleep();
+                                show_error(&message);
+                            }
+                            audio::WorkerError::Session(_, _) => {}
                         }
                     }
                     let speaking = state.recording.load(Ordering::Acquire);

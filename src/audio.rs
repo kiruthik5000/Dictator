@@ -20,10 +20,16 @@ use std::time::Duration;
 const CPU_THREADS: i32 = 4;
 const SAMPLE_RATE: i32 = 16_000;
 const VAD_WINDOW: usize = 512;
+const END_OF_SPEECH_SECONDS: f32 = 0.45;
 const MAX_SPEECH_SECONDS: f32 = 15.0;
 const AUDIO_QUEUE: usize = 64;
 const DECODE_QUEUE: usize = 4;
-type WorkerErrors = mpsc::Sender<(u64, String)>;
+pub(super) enum WorkerError {
+    Startup(String),
+    Session(u64, String),
+}
+
+type WorkerErrors = mpsc::Sender<WorkerError>;
 
 struct SpeechJob {
     session: u64,
@@ -50,11 +56,22 @@ fn recognizer_config(
     config
 }
 
+fn load_recognizer(config: &OfflineRecognizerConfig) -> Result<OfflineRecognizer> {
+    let recognizer = OfflineRecognizer::create(config)
+        .context("Failed to initialize Parakeet TDT speech recognition model")?;
+    // Exercise the inference path before any user speech arrives. The silent
+    // warmup is local and its result is discarded.
+    let stream = recognizer.create_stream();
+    stream.accept_waveform(SAMPLE_RATE, &[0.0; SAMPLE_RATE as usize]);
+    recognizer.decode(&stream);
+    Ok(recognizer)
+}
+
 fn create_vad(path: &Path) -> Result<VoiceActivityDetector> {
     let mut config = VadModelConfig::default();
     config.silero_vad.model = Some(path.to_string_lossy().into_owned());
     config.silero_vad.threshold = 0.45;
-    config.silero_vad.min_silence_duration = 0.85;
+    config.silero_vad.min_silence_duration = END_OF_SPEECH_SECONDS;
     config.silero_vad.min_speech_duration = 0.20;
     config.silero_vad.max_speech_duration = MAX_SPEECH_SECONDS;
     config.silero_vad.window_size = VAD_WINDOW as i32;
@@ -200,10 +217,12 @@ fn open_microphone(
 fn capture_session(
     state: &Arc<AppState>,
     session: u64,
-    vad_path: &Path,
+    vad: &VoiceActivityDetector,
     jobs: &mpsc::SyncSender<SpeechJob>,
 ) -> Result<()> {
-    let vad = create_vad(vad_path)?;
+    // Reuse the loaded VAD, with fresh detection and queued-segment state.
+    vad.reset();
+    vad.clear();
     let (tx, rx) = mpsc::sync_channel(AUDIO_QUEUE);
     let failed = Arc::new(AtomicBool::new(false));
     let (_mic, rate) = open_microphone(Arc::clone(state), session, tx, Arc::clone(&failed))?;
@@ -215,6 +234,8 @@ fn capture_session(
                 .context("Failed to create microphone resampler")?,
         )
     };
+    // The listening sound indicates capture is ready, including on wake.
+    state.play_start_cue(session);
     let mut buffer = Vec::with_capacity(VAD_WINDOW * 4);
     while state.is_session(session) {
         if failed.load(Ordering::Acquire) {
@@ -276,19 +297,36 @@ fn capture_worker(
     jobs: mpsc::SyncSender<SpeechJob>,
     errors: WorkerErrors,
 ) {
+    let mut vad = match create_vad(&vad_path) {
+        Ok(vad) => Some(vad),
+        Err(error) => {
+            let _ = errors.send(WorkerError::Startup(format!("{error:#}")));
+            None
+        }
+    };
     let mut handled = 0;
     while !state.shutdown.load(Ordering::Acquire) {
         if let Some(session) = state.active_session() {
             if session != handled {
                 handled = session;
-                if let Err(error) = capture_session(&state, session, &vad_path, &jobs) {
-                    let _ = errors.send((session, format!("{error:#}")));
+                let result = (|| -> Result<()> {
+                    let detector = match vad.as_ref() {
+                        Some(detector) => detector,
+                        None => vad.insert(create_vad(&vad_path)?),
+                    };
+                    let result = capture_session(&state, session, detector, &jobs);
+                    detector.reset();
+                    detector.clear();
+                    result
+                })();
+                if let Err(error) = result {
+                    let _ = errors.send(WorkerError::Session(session, format!("{error:#}")));
                 }
                 state.recording.store(false, Ordering::Release);
                 state.set_audio_rms(0.0);
             }
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -308,29 +346,37 @@ fn decode_worker(
     jobs: mpsc::Receiver<SpeechJob>,
     errors: WorkerErrors,
 ) {
-    let mut recognizer = None;
-    while !state.shutdown.load(Ordering::Acquire) {
-        if state.active_session().is_none() {
-            recognizer = None;
+    // Initialize the native recognizer once on this background worker. Keep
+    // its weights resident between sessions so the next utterance can decode
+    // immediately after VAD delivers a segment.
+    let mut recognizer = match load_recognizer(&config) {
+        Ok(model) => Some(model),
+        Err(error) => {
+            let _ = errors.send(WorkerError::Startup(format!("{error:#}")));
+            None
         }
+    };
+    while !state.shutdown.load(Ordering::Acquire) {
         let job = match jobs.recv_timeout(Duration::from_millis(100)) {
             Ok(job) => job,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if state.is_session(job.session) {
-            if recognizer.is_none() {
-                recognizer = OfflineRecognizer::create(&config);
-            }
-            let result = match recognizer.as_ref() {
-                Some(model) if state.is_session(job.session) => decode_job(model, &job, &state),
-                Some(_) => Ok(()),
-                None => Err(anyhow!(
-                    "Failed to initialize Parakeet TDT speech recognition model"
-                )),
-            };
+            let result = (|| -> Result<()> {
+                if recognizer.is_none() {
+                    recognizer = Some(load_recognizer(&config)?);
+                }
+                if let Some(model) = recognizer
+                    .as_ref()
+                    .filter(|_| state.is_session(job.session))
+                {
+                    decode_job(model, &job, &state)?;
+                }
+                Ok(())
+            })();
             if let Err(error) = result {
-                let _ = errors.send((job.session, format!("{error:#}")));
+                let _ = errors.send(WorkerError::Session(job.session, format!("{error:#}")));
             }
             if state.is_session(job.session) {
                 state.mark_activity();
@@ -372,22 +418,36 @@ mod tests {
         let wave = Wave::read(&sample_path.to_string_lossy()).context("Failed to open test WAV")?;
         assert_eq!(wave.sample_rate(), SAMPLE_RATE);
         let vad = create_vad(&vad_path)?;
-        for window in wave.samples().chunks(VAD_WINDOW) {
+        let mut segments = Vec::new();
+        // Run the fixture through normal end-of-speech detection, followed by
+        // a brief pause. Verify VAD emits speech without forcing a flush.
+        let tail = vec![0.0; SAMPLE_RATE as usize / 2 + VAD_WINDOW * 4];
+        let mut samples = wave.samples().to_vec();
+        samples.extend(tail);
+        for window in samples.chunks_exact(VAD_WINDOW) {
             vad.accept_waveform(window);
+            while let Some(segment) = vad.front() {
+                segments.push(segment.samples().to_vec());
+                vad.pop();
+            }
         }
-        vad.flush();
-        let segment = vad
-            .front()
-            .context("VAD did not identify speech in test WAV")?;
+        assert!(
+            !segments.is_empty(),
+            "VAD did not emit any speech during the pause"
+        );
         let config = recognizer_config(&encoder, &decoder, &joiner, &tokens);
-        let recognizer =
-            OfflineRecognizer::create(&config).context("Failed to load recognition model")?;
-        let stream = recognizer.create_stream();
-        stream.accept_waveform(SAMPLE_RATE, segment.samples());
-        recognizer.decode(&stream);
-        let result = stream.get_result().context("No result from recognition")?;
-        assert!(!result.text.trim().is_empty());
-        println!("Recognized: {}", result.text);
+        let recognizer = load_recognizer(&config)?;
+        let mut transcript = String::new();
+        for segment in segments {
+            let stream = recognizer.create_stream();
+            stream.accept_waveform(SAMPLE_RATE, &segment);
+            recognizer.decode(&stream);
+            let result = stream.get_result().context("No result from recognition")?;
+            transcript.push_str(&result.text);
+            transcript.push(' ');
+        }
+        assert!(!transcript.trim().is_empty());
+        println!("Recognized: {}", transcript.trim());
         Ok(())
     }
 }

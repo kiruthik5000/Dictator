@@ -37,9 +37,9 @@ Dictation RS/
 ## Usage
 
 1. Focus a text field or editor and press **Ctrl+Space** to start listening.
-2. Speak naturally. The seven dots expand into an audio-reactive waveform while you speak.
-3. Pause briefly to let the app transcribe your words and insert the text automatically.
-4. Press the shortcut again to stop listening, or wait about eight seconds without speech for the dock to hide.
+2. Wait for the start sound, then speak naturally. The seven dots expand into an audio-reactive waveform while you speak.
+3. Pause briefly to let the app transcribe your words and insert the text automatically. The voice detector submits a segment after approximately 450 ms of silence.
+4. Press the shortcut again to stop listening, or wait about eight seconds without speech for the dock to hide. A stop sound confirms the session ended. Both sounds use 70% of the original audio amplitude and play without blocking recording or changing the system volume.
 
 If Ctrl+Space is occupied, Dictation RS tries **Ctrl+Shift+Space** and then **Ctrl+Alt+Space**. Right-click the tray icon to see the registered shortcut or select **Toggle Dock** manually.
 
@@ -51,12 +51,14 @@ Right-click the tray icon and enable **Run at Startup**. Windows will launch Dic
 
 ```mermaid
 flowchart TD
+    S[Application startup] --> W[Load and warm Parakeet and Silero in background]
     A[Global shortcut or tray toggle] --> B[Start listening session]
     B --> C[CPAL microphone capture]
     C --> D[Convert to mono, resample to 16 kHz]
     D --> E[Silero voice activity detection]
     E -->|Speech segment| F[Bounded recognition queue]
     F --> G[Parakeet TDT INT8 via sherpa-onnx]
+    W --> G
     G --> H[Format transcription]
     H --> I[Insert text into focused application]
     C --> J[Live audio level]
@@ -64,10 +66,10 @@ flowchart TD
     G --> K
     I --> L{Inactivity timeout}
     L -->|Continue listening| C
-    L -->|Eight seconds idle| M[Close microphone, release model, hide dock]
+    L -->|Eight seconds idle| M[Close microphone and hide dock; keep model ready]
 ```
 
-The microphone opens on demand. Silero detects speech and splits it into segments of up to 15 seconds. A separate worker loads the Parakeet model when the first speech segment arrives and recognizes queued audio while capture continues. Session checks prevent stale transcriptions from being inserted after stopping. When the app sleeps, the microphone closes, the recognizer is released, and the dock stops rendering.
+The microphone opens on demand. Background workers load Silero and Parakeet as the application starts, and Parakeet processes a short silent warmup to prepare its inference path for real speech. Silero detects speech and splits it into segments of up to 15 seconds, with an approximately 450 ms silence endpoint. A separate worker recognizes queued audio while capture continues. Session checks prevent stale transcriptions from being inserted after stopping. When the app sleeps, the microphone closes and the dock stops rendering. The models remain resident until the app exits, so the next session avoids reloading them.
 
 The lightweight UI uses a translucent Win32 layered window and tiny-skia. Listening shows gently pulsing dots, recording stretches them into a mint waveform, and transcription shows a traveling blue pulse. The focused application remains available while the overlay is displayed.
 
@@ -85,6 +87,9 @@ dictation-rs/
 │   │   ├── app.rc               # Windows icon resource definition
 │   │   └── *.png                # Original icon artwork
 │   └── overlay.slint            # Earlier UI mockup
+├── audio/
+│   ├── start.mp3                # Listening-ready cue
+│   └── stop.wav                 # Stop-listening cue
 ├── glass-ui.skill/
 │   └── SKILL.md                 # Glass UI implementation guide
 ├── sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/
@@ -92,7 +97,7 @@ dictation-rs/
 │   ├── tokens.txt               # Recognition vocabulary
 │   └── test_wavs/               # Offline recognition test audio
 ├── silero_vad.onnx              # Voice activity model
-├── build.rs                    # Embed Windows icon resources
+├── build.rs                    # Embed icon and prepare volume-adjusted sound cues
 ├── Cargo.toml                  # Rust dependencies and build settings
 ├── Cargo.lock                  # Pinned dependency versions
 ├── AGENTS.md                   # Coding agent quick reference
@@ -121,12 +126,14 @@ Approximate results observed on a Windows laptop with a 12th-generation Intel Co
 | Parakeet INT8 model files | 630 MiB |
 | Silero VAD model | 0.6 MiB |
 | Total extracted runtime files | 650 MiB |
-| Idle RAM (fresh startup, tray only) | 12–18 MiB |
-| Peak recognition RAM (bundled WAV smoke test) | 800 MiB |
+| Idle RAM (before the background model loads) | 12–18 MiB |
+| Expected idle RAM with model ready | 600–800 MiB |
+| Peak recognition RAM (previous bundled WAV smoke test) | 800 MiB |
 | Startup time to dock-window initialization | 3 seconds |
-| Audio processing sample | Around 8 seconds for a 7-second WAV, including model initialization |
+| Silence before segment submission | 450 ms |
+| Previous cold audio processing sample | Around 8 seconds for a 7-second WAV, including model initialization |
 
-These rounded figures are indicative of previous local checks and depend on the Windows version, CPU, audio length, model-loading state, and available memory. The recognition figure is the approximate peak working set of the offline model smoke test, so live dictation may consume more or less memory. The model stays loaded during an active session after the first speech segment arrives and is released when the recorder sleeps. The first transcription may take longer because of model loading.
+These rounded figures combine previous local checks and an estimate for warm idle memory. Actual working set depends on the Windows version, CPU, audio length, and available memory. The model is preloaded in the background to avoid initialization between sessions, so idle RAM is higher once it is ready. Dictation immediately after opening the application may still wait for the initial warmup to complete. The earlier cold processing sample includes initialization and is not a measurement of the updated warm transcription latency.
 
 The app uses bounded audio and speech queues, four recognition threads, and a single VAD thread. The overlay renders at approximately 30 FPS while listening and 60 FPS during active animation, with rendering suspended while hidden.
 
@@ -140,7 +147,7 @@ cargo check --locked
 cargo build --release --locked
 ```
 
-The build creates `target/release/dictation-rs.exe` and embeds the icon resource from `ui/icons/dictation.ico`. To customize the shortcut, edit the candidates in `register_hotkey()` in [src/main.rs](src/main.rs) and rebuild. See [AGENTS.md](AGENTS.md) for function-level navigation and runtime details.
+The build creates `target/release/dictation-rs.exe`, embeds the icon resource from `ui/icons/dictation.ico`, and converts the two files in `audio/` into embedded 16-bit PCM cues. To replace the sounds, update `audio/start.mp3` or `audio/stop.wav` and rebuild. Adjust `CUE_GAIN` in `build.rs` to change their volume. To customize the shortcut, edit the candidates in `register_hotkey()` in [src/main.rs](src/main.rs) and rebuild. See [AGENTS.md](AGENTS.md) for function-level navigation and runtime details.
 
 ### Tests
 
@@ -174,7 +181,7 @@ Keep generated executables and large local model files out of regular Git commit
 Configure the GitHub repository as your `origin` remote, then stage and inspect the source files.
 
 ```powershell
-git add .gitignore Cargo.toml Cargo.lock build.rs README.md AGENTS.md src/main.rs src/audio.rs src/glass.rs ui/ glass-ui.skill/
+git add .gitignore Cargo.toml Cargo.lock build.rs README.md AGENTS.md src/main.rs src/audio.rs src/glass.rs ui/ audio/ glass-ui.skill/
 git status
 git commit -m "Prepare Dictation RS Windows release"
 git push -u origin main
