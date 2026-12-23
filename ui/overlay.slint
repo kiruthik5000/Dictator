@@ -1,0 +1,57 @@
+export component AppWindow inherits Window {
+    in property <string> status-text: "Listening...";
+    in property <bool> is-speaking: false;
+    in property <bool> is-processing: false;
+    in property <float> anim-phase: 0.0;
+
+    width: 240px;
+    height: 48px;
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        border-radius: 24px;
+        background: #141820;
+        border-width: 1.5px;
+        border-color: root.is-processing ? #38BDF8 : (root.is-speaking ? #14B8A6 : #2A3241);
+
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 12px;
+            alignment: center;
+
+            // 5-bar animated waveform indicator
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: center;
+
+                for offset[idx] in [0.0, 1.1, 2.2, 3.3, 4.4]: Rectangle {
+                    width: 3.5px;
+                    border-radius: 2px;
+                    background: root.is-processing ? #38BDF8 : (root.is-speaking ? #14B8A6 : #64748B);
+                    height: root.is-processing
+                        ? 10px + 6px * abs(Math.sin((root.anim-phase * 1.4 + offset) * 1rad))
+                        : (root.is-speaking
+                            ? 8px + 16px * abs(Math.sin((root.anim-phase + offset) * 1rad))
+                            : 6px + 3px * abs(Math.sin((root.anim-phase * 0.4 + offset) * 1rad)));
+
+                    animate height { duration: 60ms; easing: ease-out; }
+                    animate background { duration: 150ms; }
+                }
+            }
+
+            // Status text
+            Text {
+                text: root.status-text;
+                color: #F8FAFC;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
