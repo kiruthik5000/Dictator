@@ -11,7 +11,7 @@ Offline, lightweight voice dictation for Windows, built with Rust and local AI s
 - Windows 10 or 11, 64-bit.
 - A working microphone.
 - [Microsoft Visual C++ Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/). Install it if the runtime is missing.
-- Approximately 650 MiB of free disk space for the extracted executable and speech models. Keep additional space for the downloaded ZIP.
+- Approximately 650 MiB of free disk space for the default Parakeet package. Keep additional space for the downloaded ZIP.
 
 The prebuilt application runs offline without Rust, Python, Visual Studio, or a C++ compiler.
 
@@ -51,13 +51,13 @@ Right-click the tray icon and enable **Run at Startup**. Windows will launch Dic
 
 ```mermaid
 flowchart TD
-    S[Application startup] --> W[Load and warm Parakeet and Silero in background]
+    S[Application startup] --> W[Load the selected recognizer and Silero in background]
     A[Global shortcut or tray toggle] --> B[Start listening session]
     B --> C[CPAL microphone capture]
     C --> D[Convert to mono, resample to 16 kHz]
     D --> E[Silero voice activity detection]
     E -->|Speech segment| F[Bounded recognition queue]
-    F --> G[Parakeet TDT INT8 via sherpa-onnx]
+    F --> G[Parakeet ONNX or TinyASR]
     W --> G
     G --> H[Format transcription]
     H --> I[Insert text into focused application]
@@ -69,7 +69,7 @@ flowchart TD
     L -->|Eight seconds idle| M[Close microphone and hide dock; keep model ready]
 ```
 
-The microphone opens on demand. Background workers load Silero and Parakeet as the application starts, and Parakeet processes a short silent warmup to prepare its inference path for real speech. Silero detects speech and splits it into segments of up to 15 seconds, with an approximately 450 ms silence endpoint. A separate worker recognizes queued audio while capture continues. Session checks prevent stale transcriptions from being inserted after stopping. When the app sleeps, the microphone closes and the dock stops rendering. The models remain resident until the app exits, so the next session avoids reloading them.
+The microphone opens on demand. Background workers load Silero and the selected English recognizer at startup. Silero detects speech and splits it into segments of up to 15 seconds, with an approximately 450 ms silence endpoint. A separate worker recognizes queued audio while capture continues. Session checks prevent stale transcriptions from being inserted after stopping. When the app sleeps, the microphone closes and the dock stops rendering. The models remain resident until the app exits, so the next session avoids reloading them.
 
 The lightweight UI uses a translucent Win32 layered window and tiny-skia. Listening shows gently pulsing dots, recording stretches them into a mint waveform, and transcription shows a traveling blue pulse. The focused application remains available while the overlay is displayed.
 
@@ -79,7 +79,8 @@ The lightweight UI uses a translucent Win32 layered window and tiny-skia. Listen
 dictation-rs/
 ├── src/
 │   ├── main.rs                  # Win32 shell, tray, shortcut, session state
-│   ├── audio.rs                 # Capture, VAD, ASR, text formatting and insertion
+│   ├── audio.rs                 # Capture, VAD, decode queue, and text insertion
+│   ├── recognizer.rs            # Model loading and segment recognition
 │   └── glass.rs                 # Layered-window renderer and dot animations
 ├── ui/
 │   ├── icons/
@@ -111,14 +112,14 @@ dictation-rs/
 | Native desktop application | Rust, Win32, windows-sys |
 | Microphone input | CPAL |
 | Voice activity detection | Silero VAD |
-| Speech recognition | NVIDIA Parakeet TDT INT8, sherpa-onnx |
+| Speech recognition | NVIDIA Parakeet TDT INT8 via sherpa-onnx, or Telegram TinyASR INT4 |
 | Overlay and animation | tiny-skia, GDI, layered windows |
 | Global shortcut | global-hotkey |
 | Text formatting and insertion | Rust, arboard, Enigo |
 
 ## Performance
 
-Approximate results observed on a Windows laptop with a 12th-generation Intel Core i5-1235U, using the optimized release build.
+Approximate results for Parakeet on a Windows laptop with a 12th-generation Intel Core i5-1235U, using the optimized release build.
 
 | Metric | Approximate value |
 | --- | ---: |
@@ -149,14 +150,41 @@ cargo build --release --locked
 
 The build creates `target/release/dictation-rs.exe`, embeds the icon resource from `ui/icons/dictation.ico`, and converts the two files in `audio/` into embedded 16-bit PCM cues. To replace the sounds, update `audio/start.mp3` or `audio/stop.wav` and rebuild. Adjust `CUE_GAIN` in `build.rs` to change their volume. To customize the shortcut, edit the candidates in `register_hotkey()` in [src/main.rs](src/main.rs) and rebuild. See [AGENTS.md](AGENTS.md) for function-level navigation and runtime details.
 
+### Select TinyASR
+
+Set `ASR_BACKEND` in [src/main.rs](src/main.rs) to `AsrBackend::TinyAsr` and rebuild. Use `AsrBackend::ParakeetOnnx` for the default Parakeet model. Both modes transcribe English. The TinyASR build uses the `en` language of Telegram’s English/Russian/Ukrainian INT4 pack. [Telegram TinyASR model card](https://huggingface.co/TelegramMessenger/TinyASR)
+
+From the repository root, use the Hugging Face CLI to download the pack and its companion VAD, then decompress them with PowerShell.
+
+```powershell
+hf download TelegramMessenger/TinyASR models/en-ru-uk.tzf.gz models/silero_vad.onnx.gz --local-dir target/tinyasr-download
+if ($LASTEXITCODE -ne 0) { throw 'TinyASR download failed.' }
+New-Item -ItemType Directory -Path tinyasr -Force | Out-Null
+foreach ($model in 'en-ru-uk.tzf', 'silero_vad.onnx') {
+    $archive = [IO.File]::OpenRead((Join-Path $PWD "target/tinyasr-download/models/$model.gz"))
+    try {
+        $gzip = [IO.Compression.GZipStream]::new($archive, [IO.Compression.CompressionMode]::Decompress)
+        try {
+            $output = [IO.File]::Create((Join-Path $PWD "tinyasr/$model.tmp"))
+            try { $gzip.CopyTo($output) } finally { $output.Dispose() }
+        } finally { $gzip.Dispose() }
+    } finally { $archive.Dispose() }
+    Move-Item -LiteralPath "tinyasr/$model.tmp" -Destination "tinyasr/$model" -Force
+}
+cargo build --release --locked
+```
+
+For a portable TinyASR build, put `silero_vad.onnx` beside the executable and place `en-ru-uk.tzf` and the companion `silero_vad.onnx` inside its `tinyasr/` directory. The app runs offline once those files are in place. The Rust runtime source is vendored at upstream revision `c2e03f26442ab2e4b9e14c3919a85eede2f86d84` to support offline builds. [TinyASR runtime source](https://github.com/dkaraush/tinyasr/tree/c2e03f26442ab2e4b9e14c3919a85eede2f86d84)
+
 ### Tests
 
 ```powershell
 cargo test --locked --offline dots_morph_through_dictation_states
+$env:DICTATOR_TEST_WAV = (Resolve-Path 'path/to/english.wav').Path
 cargo test --locked --offline bundled_audio_recognition -- --ignored --nocapture
 ```
 
-The first test verifies the dock's animation and alpha blending. The second loads the bundled speech model and recognizes a local WAV file. Run the executable in a Windows desktop session to verify microphone capture, text insertion, shortcuts, the tray, and startup behavior.
+The first test verifies the dock's animation and alpha blending. The second recognizes a local 16 kHz mono English WAV using the selected backend. Repeat it with both source settings and the same WAV to compare transcripts and timings. If you have the Parakeet distribution, its `test_wavs/0.wav` is suitable for both settings. Run the executable in a Windows desktop session to verify microphone capture, text insertion, shortcuts, the tray, and startup behavior.
 
 ## Publishing
 
@@ -174,6 +202,7 @@ Keep generated executables and large local model files out of regular Git commit
 /parakeet.tar.bz2
 /sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8/
 /silero_vad.onnx
+/tinyasr/
 /src/main.exe
 /src/main.pdb
 ```
@@ -181,7 +210,7 @@ Keep generated executables and large local model files out of regular Git commit
 Configure the GitHub repository as your `origin` remote, then stage and inspect the source files.
 
 ```powershell
-git add .gitignore Cargo.toml Cargo.lock build.rs README.md AGENTS.md src/main.rs src/audio.rs src/glass.rs ui/ audio/ glass-ui.skill/
+git add .gitignore Cargo.toml Cargo.lock build.rs README.md AGENTS.md src/ vendor/tinyasr/ ui/ audio/ glass-ui.skill/
 git status
 git commit -m "Prepare Dictation RS Windows release"
 git push -u origin main
@@ -199,11 +228,20 @@ if (Test-Path $stage) { throw 'Choose a fresh staging folder/version.' }
 New-Item -ItemType Directory -Path $stage
 Copy-Item target/release/dictation-rs.exe -Destination $stage
 Copy-Item silero_vad.onnx -Destination $stage
+# With AsrBackend::ParakeetOnnx selected
 Copy-Item sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8 -Destination $stage -Recurse
 Copy-Item README.md -Destination $stage
 ```
 
-Include the applicable license and attribution notices for the distributed models and linked dependencies. The packaged model README includes attribution for NVIDIA Parakeet and the sherpa-onnx export. Upstream projects include [Parakeet TDT](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2), [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx), and [Silero VAD](https://github.com/snakers4/silero-vad).
+For a TinyASR release, use a freshly built TinyASR executable and run the following commands in place of the Parakeet directory copy.
+
+```powershell
+New-Item -ItemType Directory -Path "$stage/tinyasr" | Out-Null
+Copy-Item tinyasr/en-ru-uk.tzf,tinyasr/silero_vad.onnx -Destination "$stage/tinyasr"
+Copy-Item vendor/tinyasr/LICENSE -Destination "$stage/TinyASR-LICENSE.txt"
+```
+
+Include the applicable license and attribution notices for the distributed models and linked dependencies. For Parakeet, include the packaged model README with its NVIDIA and sherpa-onnx attribution. For TinyASR, include the vendored Apache 2.0 license, the Telegram model attribution, and the MIT notice for the companion Silero VAD. [Parakeet TDT](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v2) · [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) · [TinyASR model attribution](https://huggingface.co/TelegramMessenger/TinyASR#license) · [Silero VAD license](https://github.com/snakers4/silero-vad/blob/master/LICENSE)
 
 ```powershell
 Compress-Archive -Path "$stage\*" -DestinationPath "$stage.zip"

@@ -480,6 +480,7 @@ dependencies = [
  "rusty_mp3",
  "sherpa-onnx",
  "tiny-skia",
+ "tinyasr",
  "windows-sys 0.59.0",
 ]
 
@@ -1911,6 +1912,10 @@ dependencies = [
  "bytemuck",
  "strict-num",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

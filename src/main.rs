@@ -2,11 +2,13 @@
 
 mod audio;
 mod glass;
+mod recognizer;
 
 use anyhow::{anyhow, Context, Result};
 use glass::{Renderer, DOCK_TOP_Y, MARGIN, WIN_H, WIN_W};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use recognizer::{verify_model_file, AsrBackend, RecognizerPaths};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
@@ -42,7 +44,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const IDLE_SECONDS: u64 = 8;
 
-const MODEL_DIR_NAME: &str = "sherpa-onnx-nemo-parakeet-tdt-0.6b-v2-int8";
+const ASR_BACKEND: AsrBackend = AsrBackend::TinyAsr;
 const VAD_FILE_NAME: &str = "silero_vad.onnx";
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -480,7 +482,7 @@ fn play_cue(wav: &'static [u8]) {
 // MODEL PATH DISCOVERY & INITIALIZATION
 // ============================================================
 
-fn resolve_base_dir() -> PathBuf {
+fn resolve_base_dir(backend: AsrBackend) -> PathBuf {
     let starts = [
         std::env::current_exe()
             .ok()
@@ -488,31 +490,25 @@ fn resolve_base_dir() -> PathBuf {
         std::env::current_dir().ok(),
     ];
 
+    let mut first_with_vad = None;
     for start in starts.into_iter().flatten() {
         for ancestor in start.ancestors() {
             if ancestor.join(VAD_FILE_NAME).is_file() {
-                return ancestor.to_path_buf();
+                if RecognizerPaths::verify(ancestor, backend).is_ok() {
+                    return ancestor.to_path_buf();
+                }
+                first_with_vad.get_or_insert_with(|| ancestor.to_path_buf());
             }
         }
     }
 
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    first_with_vad.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
-fn verify_models(base: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf)> {
+fn verify_models(base: &Path, backend: AsrBackend) -> Result<(PathBuf, RecognizerPaths)> {
     let vad = base.join(VAD_FILE_NAME);
-    let model_dir = base.join(MODEL_DIR_NAME);
-    let encoder = model_dir.join("encoder.int8.onnx");
-    let decoder = model_dir.join("decoder.int8.onnx");
-    let joiner = model_dir.join("joiner.int8.onnx");
-    let tokens = model_dir.join("tokens.txt");
-
-    for path in [&vad, &encoder, &decoder, &joiner, &tokens] {
-        if !path.is_file() {
-            return Err(anyhow!("Missing required model file: {}", path.display()));
-        }
-    }
-    Ok((vad, encoder, decoder, joiner, tokens))
+    verify_model_file(&vad)?;
+    Ok((vad, RecognizerPaths::verify(base, backend)?))
 }
 
 fn show_error(error: &str) {
@@ -552,8 +548,8 @@ fn run() -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let base = resolve_base_dir();
-    let (vad_path, enc_path, dec_path, join_path, tok_path) = verify_models(&base)?;
+    let base = resolve_base_dir(ASR_BACKEND);
+    let (vad_path, recognizer_paths) = verify_models(&base, ASR_BACKEND)?;
     let hwnd = unsafe { create_dock_window()? };
     let (_hotkey_manager, toggle_hotkey, hotkey_error) = match register_hotkey() {
         Ok((manager, hotkey, label)) => {
@@ -569,15 +565,7 @@ fn run() -> Result<()> {
     }
     let state = Arc::new(AppState::new());
     let (error_tx, error_rx) = mpsc::channel();
-    let workers = audio::start_workers(
-        Arc::clone(&state),
-        vad_path,
-        enc_path,
-        dec_path,
-        join_path,
-        tok_path,
-        error_tx,
-    );
+    let workers = audio::start_workers(Arc::clone(&state), vad_path, recognizer_paths, error_tx);
 
     const TIMER_ID: usize = 1;
     const IDLE_TIMER_MS: u32 = 100;
