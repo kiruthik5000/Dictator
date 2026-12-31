@@ -1,3 +1,4 @@
+use crate::recognizer::{Recognizer, RecognizerPaths};
 use crate::AppState;
 use anyhow::{anyhow, Context, Result};
 use arboard::Clipboard;
@@ -7,18 +8,14 @@ use enigo::{
     Direction::{Click, Press, Release},
     Enigo, Key, Keyboard, Settings,
 };
-use sherpa_onnx::{
-    LinearResampler, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig,
-    VadModelConfig, VoiceActivityDetector,
-};
+use sherpa_onnx::{LinearResampler, VadModelConfig, VoiceActivityDetector};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-const CPU_THREADS: i32 = 4;
-const SAMPLE_RATE: i32 = 16_000;
+pub(super) const SAMPLE_RATE: i32 = 16_000;
 const VAD_WINDOW: usize = 512;
 const END_OF_SPEECH_SECONDS: f32 = 0.45;
 const MAX_SPEECH_SECONDS: f32 = 15.0;
@@ -34,37 +31,6 @@ type WorkerErrors = mpsc::Sender<WorkerError>;
 struct SpeechJob {
     session: u64,
     samples: Vec<f32>,
-}
-
-fn recognizer_config(
-    encoder: &Path,
-    decoder: &Path,
-    joiner: &Path,
-    tokens: &Path,
-) -> OfflineRecognizerConfig {
-    let mut config = OfflineRecognizerConfig::default();
-    config.model_config.transducer = OfflineTransducerModelConfig {
-        encoder: Some(encoder.to_string_lossy().into_owned()),
-        decoder: Some(decoder.to_string_lossy().into_owned()),
-        joiner: Some(joiner.to_string_lossy().into_owned()),
-    };
-    config.model_config.tokens = Some(tokens.to_string_lossy().into_owned());
-    config.model_config.model_type = Some("nemo_transducer".into());
-    config.model_config.provider = Some("cpu".into());
-    config.model_config.num_threads = CPU_THREADS;
-    config.decoding_method = Some("greedy_search".into());
-    config
-}
-
-fn load_recognizer(config: &OfflineRecognizerConfig) -> Result<OfflineRecognizer> {
-    let recognizer = OfflineRecognizer::create(config)
-        .context("Failed to initialize Parakeet TDT speech recognition model")?;
-    // Exercise the inference path before any user speech arrives. The silent
-    // warmup is local and its result is discarded.
-    let stream = recognizer.create_stream();
-    stream.accept_waveform(SAMPLE_RATE, &[0.0; SAMPLE_RATE as usize]);
-    recognizer.decode(&stream);
-    Ok(recognizer)
 }
 
 fn create_vad(path: &Path) -> Result<VoiceActivityDetector> {
@@ -330,26 +296,16 @@ fn capture_worker(
     }
 }
 
-fn decode_job(recognizer: &OfflineRecognizer, job: &SpeechJob, state: &AppState) -> Result<()> {
-    let stream = recognizer.create_stream();
-    stream.accept_waveform(SAMPLE_RATE, &job.samples);
-    recognizer.decode(&stream);
-    if let Some(result) = stream.get_result() {
-        paste_text(&result.text, state, job.session)?;
-    }
-    Ok(())
-}
-
 fn decode_worker(
     state: Arc<AppState>,
-    config: OfflineRecognizerConfig,
+    paths: RecognizerPaths,
     jobs: mpsc::Receiver<SpeechJob>,
     errors: WorkerErrors,
 ) {
     // Initialize the native recognizer once on this background worker. Keep
     // its weights resident between sessions so the next utterance can decode
     // immediately after VAD delivers a segment.
-    let mut recognizer = match load_recognizer(&config) {
+    let mut recognizer = match Recognizer::load(&paths) {
         Ok(model) => Some(model),
         Err(error) => {
             let _ = errors.send(WorkerError::Startup(format!("{error:#}")));
@@ -365,13 +321,14 @@ fn decode_worker(
         if state.is_session(job.session) {
             let result = (|| -> Result<()> {
                 if recognizer.is_none() {
-                    recognizer = Some(load_recognizer(&config)?);
+                    recognizer = Some(Recognizer::load(&paths)?);
                 }
                 if let Some(model) = recognizer
                     .as_ref()
                     .filter(|_| state.is_session(job.session))
                 {
-                    decode_job(model, &job, &state)?;
+                    let transcript = model.transcribe(&job.samples)?;
+                    paste_text(&transcript, &state, job.session)?;
                 }
                 Ok(())
             })();
@@ -389,18 +346,14 @@ fn decode_worker(
 pub(super) fn start_workers(
     state: Arc<AppState>,
     vad: PathBuf,
-    encoder: PathBuf,
-    decoder: PathBuf,
-    joiner: PathBuf,
-    tokens: PathBuf,
+    paths: RecognizerPaths,
     errors: WorkerErrors,
 ) -> [JoinHandle<()>; 2] {
-    let config = recognizer_config(&encoder, &decoder, &joiner, &tokens);
     let (job_tx, job_rx) = mpsc::sync_channel(DECODE_QUEUE);
     let capture_state = Arc::clone(&state);
     let capture_errors = errors.clone();
     let capture = thread::spawn(move || capture_worker(capture_state, vad, job_tx, capture_errors));
-    let decode = thread::spawn(move || decode_worker(state, config, job_rx, errors));
+    let decode = thread::spawn(move || decode_worker(state, paths, job_rx, errors));
     [capture, decode]
 }
 
@@ -410,12 +363,14 @@ mod tests {
     use sherpa_onnx::Wave;
 
     #[test]
-    #[ignore = "loads the bundled 652 MB model; run explicitly for offline recognition smoke test"]
+    #[ignore = "requires local model assets and a 16 kHz mono English test WAV"]
     fn bundled_audio_recognition() -> Result<()> {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (vad_path, encoder, decoder, joiner, tokens) = crate::verify_models(base)?;
-        let sample_path = encoder.parent().unwrap().join("test_wavs/0.wav");
-        let wave = Wave::read(&sample_path.to_string_lossy()).context("Failed to open test WAV")?;
+        let (vad_path, paths) = crate::verify_models(base, crate::ASR_BACKEND)?;
+        let sample_path = std::env::var("DICTATOR_TEST_WAV")
+            .context("Set DICTATOR_TEST_WAV to a 16 kHz mono English WAV")?;
+        let wave = Wave::read(&sample_path)
+            .with_context(|| format!("Failed to open test WAV: {sample_path}"))?;
         assert_eq!(wave.sample_rate(), SAMPLE_RATE);
         let vad = create_vad(&vad_path)?;
         let mut segments = Vec::new();
@@ -435,16 +390,19 @@ mod tests {
             !segments.is_empty(),
             "VAD did not emit any speech during the pause"
         );
-        let config = recognizer_config(&encoder, &decoder, &joiner, &tokens);
-        let recognizer = load_recognizer(&config)?;
+        let loading = std::time::Instant::now();
+        let recognizer = Recognizer::load(&paths)?;
+        println!("Model load and warmup: {:?}", loading.elapsed());
         let mut transcript = String::new();
-        for segment in segments {
-            let stream = recognizer.create_stream();
-            stream.accept_waveform(SAMPLE_RATE, &segment);
-            recognizer.decode(&stream);
-            let result = stream.get_result().context("No result from recognition")?;
-            transcript.push_str(&result.text);
+        for (index, segment) in segments.into_iter().enumerate() {
+            let decoding = std::time::Instant::now();
+            transcript.push_str(&recognizer.transcribe(&segment)?);
             transcript.push(' ');
+            println!(
+                "Segment {} recognition: {:?}",
+                index + 1,
+                decoding.elapsed()
+            );
         }
         assert!(!transcript.trim().is_empty());
         println!("Recognized: {}", transcript.trim());
